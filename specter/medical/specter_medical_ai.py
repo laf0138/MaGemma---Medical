@@ -9,7 +9,9 @@ Responsibilities:
   3. Build dynamic MedGemma prompts that include real vitals + patient profile
   4. Query ChromaDB RAG for relevant clinical guidance
   5. Run MedGemma 4B inference via Ollama
-  6. Publish diagnosis back to MQTT (shtf/medical/diagnosis/<patient_id>)
+  6. Publish diagnosis back to MQTT (shtf/medical/diagnosis/<patient_id>,
+     retained, with seq + expiry + an allergy/critical-flag screen). Failures
+     go to shtf/medical/ai/error/<patient_id>, never retained.
 
 Model: MedGemma 4B Q4_K_M via Ollama (~1.9GB, 40-50 tok/s, 3-5s response)
 
@@ -116,6 +118,11 @@ class Config:
     temperature: float = 0.3  # low temp: clinical reasoning, not creativity
 
     request_timeout: int = 120
+
+    # How long a published diagnosis stays valid. After this the engine
+    # clears the retained message, and consumers must treat it as expired
+    # (it carries expires_at_utc) even if they still hold a copy.
+    diagnosis_ttl_seconds: int = 900
 
 
 # ---------------------------------------------------------------------------
@@ -593,6 +600,135 @@ class OllamaClient:
 
 
 # ---------------------------------------------------------------------------
+# Post-generation safety screen
+# ---------------------------------------------------------------------------
+#
+# The model is told about allergies and critical flags in the prompt, but
+# nothing used to verify that its ANSWER respects them. This is a keyword
+# screen of the generated text against the patient's recorded allergies and
+# the drug classes named in their critical flags. It is deliberately simple
+# and conservative: it can miss a drug that is not in DRUG_CLASSES (the list
+# is NOT exhaustive) and it cannot understand clinical context. It exists to
+# put a visible "check this" marker on an answer, never to certify one safe.
+
+DRUG_CLASSES: Dict[str, List[str]] = {
+    "penicillin": ["penicillin", "amoxicillin", "ampicillin", "piperacillin", "augmentin",
+                   "amoxicillin-clavulanate", "clavulanate", "nafcillin", "oxacillin",
+                   "dicloxacillin"],
+    "cephalosporin": ["cephalosporin", "cephalexin", "cefazolin", "ceftriaxone", "cefdinir",
+                      "cefuroxime", "cefepime", "ceftazidime", "cefadroxil", "cefixime", "keflex"],
+    "sulfa": ["sulfa", "sulfamethoxazole", "trimethoprim-sulfamethoxazole", "co-trimoxazole",
+              "cotrimoxazole", "bactrim", "septra", "sulfadiazine", "sulfasalazine"],
+    "nsaid": ["nsaid", "ibuprofen", "naproxen", "ketorolac", "diclofenac", "meloxicam",
+              "celecoxib", "indomethacin", "aspirin", "advil", "motrin", "aleve"],
+    "aminoglycoside": ["aminoglycoside", "gentamicin", "tobramycin", "amikacin",
+                       "streptomycin", "neomycin"],
+    "fluoroquinolone": ["fluoroquinolone", "ciprofloxacin", "levofloxacin", "moxifloxacin",
+                        "ofloxacin", "cipro"],
+    "macrolide": ["macrolide", "azithromycin", "clarithromycin", "erythromycin"],
+    "tetracycline": ["tetracycline", "doxycycline", "minocycline"],
+    "opioid": ["opioid", "morphine", "codeine", "oxycodone", "hydrocodone", "tramadol",
+               "fentanyl"],
+    "live vaccine": ["live vaccine", "live attenuated", "mmr", "varicella vaccine",
+                     "yellow fever vaccine", "flumist"],
+}
+
+SAFETY_LIMITS = (
+    "Keyword screen only: it checks the answer text against recorded allergies and "
+    "drug classes named in critical flags. The drug list is not exhaustive and it "
+    "cannot judge clinical context. A 'clear' result is not clearance."
+)
+
+# A negation word shortly before a drug name usually means the answer is
+# warning AGAINST it ("avoid ibuprofen"), which is expected, lower-risk text.
+_NEGATION = re.compile(
+    r"\b(avoid|do not|don't|never|no|not|without|contraindicated|allergic|allergy|"
+    r"instead of|rather than|except)\b",
+    re.I,
+)
+
+
+def _term_regex(term: str) -> "re.Pattern[str]":
+    return re.compile(r"(?<![\w-])" + re.escape(term) + r"(?:e?s)?(?![\w-])", re.I)
+
+
+def _watch_terms(profile: "PatientProfile") -> Dict[str, Dict[str, str]]:
+    """term -> {source, origin}: everything the answer must not recommend."""
+    watch: Dict[str, Dict[str, str]] = {}
+
+    def add(term: str, source: str, origin: str) -> None:
+        term = term.strip().lower()
+        if len(term) >= 3 and term not in watch:
+            watch[term] = {"source": source, "origin": origin}
+
+    def add_classes(text: str, source: str, origin: str) -> None:
+        low = text.lower()
+        for members in DRUG_CLASSES.values():
+            if any(_term_regex(m).search(low) for m in members):
+                for m in members:
+                    add(m, source, origin)
+
+    for allergy in profile.allergies or []:
+        text = str(allergy)
+        add(re.sub(r"\(.*?\)", "", text), "allergy", text)  # "Penicillin (rash)" -> penicillin
+        add_classes(text, "allergy", text)
+    for flag in profile.critical_flags or []:
+        add_classes(str(flag), "critical_flag", str(flag))
+    return watch
+
+
+def check_answer_safety(answer: str, profile: "PatientProfile") -> Dict[str, Any]:
+    """Screen a generated answer against the patient's allergies / critical flags.
+
+    status:
+      review_required  a watched drug is mentioned and not obviously negated
+      mentions_only    watched drugs appear only in apparently negated context
+      clear            no watched term found (NOT a clearance - see SAFETY_LIMITS)
+      no_data          the profile records no allergies or flags, so nothing
+                       could be checked; allergy status is UNKNOWN
+    """
+    allergies = [str(a) for a in (profile.allergies or [])]
+    result: Dict[str, Any] = {
+        "checked": True,
+        "status": "clear",
+        "allergies_on_file": allergies,
+        "allergy_data_on_file": bool(allergies),
+        "critical_flags_on_file": len(profile.critical_flags or []),
+        "hits": [],
+        "limits": SAFETY_LIMITS,
+    }
+    watch = _watch_terms(profile)
+    if not allergies and not watch:
+        result["status"] = "no_data"
+        return result
+
+    seen = set()
+    for term, info in watch.items():
+        for m in _term_regex(term).finditer(answer):
+            key = (term, m.start())
+            if key in seen:
+                continue
+            seen.add(key)
+            sentence_start = max(answer.rfind(".", 0, m.start()), answer.rfind("\n", 0, m.start())) + 1
+            before = answer[max(sentence_start, m.start() - 40):m.start()]
+            result["hits"].append({
+                "term": term,
+                "matched": m.group(0),
+                "source": info["source"],
+                "origin": info["origin"],
+                "likely_negated": bool(_NEGATION.search(before)),
+                "context": answer[max(0, m.start() - 60):m.end() + 60].replace("\n", " "),
+            })
+    if result["hits"]:
+        result["status"] = (
+            "review_required"
+            if any(not h["likely_negated"] for h in result["hits"])
+            else "mentions_only"
+        )
+    return result
+
+
+# ---------------------------------------------------------------------------
 # Engine
 # ---------------------------------------------------------------------------
 
@@ -605,6 +741,11 @@ class MedicalAIEngine:
     TOPIC_VITALS = "shtf/medical/vitals/#"
     TOPIC_QUERY = "shtf/medical/query/#"
     TOPIC_PROFILE = "shtf/medical/profile/#"
+    # Answers are retained on TOPIC_DIAGNOSIS; failures go to TOPIC_ERROR and
+    # are NOT retained, so a busy/timeout notice can never overwrite (or be
+    # replayed in place of) the last real answer.
+    TOPIC_DIAGNOSIS = "shtf/medical/diagnosis/{patient_id}"
+    TOPIC_ERROR = "shtf/medical/ai/error/{patient_id}"
 
     def __init__(self, cfg: Config):
         self.cfg = cfg
@@ -622,6 +763,12 @@ class MedicalAIEngine:
         self.connected = False
 
         self._busy = threading.Lock()
+
+        # Per-patient sequence numbers and expiry timers for published
+        # diagnoses (see _publish_diagnosis / _arm_expiry).
+        self._seq_lock = threading.Lock()
+        self._last_seq: Dict[str, int] = {}
+        self._expiry_timers: Dict[str, threading.Timer] = {}
 
     # -- MQTT lifecycle ----------------------------------------------------
 
@@ -739,10 +886,11 @@ class MedicalAIEngine:
 
     def _run_query(self, patient_id: str, question: str, request_id: str) -> None:
         if not self._busy.acquire(blocking=False):
-            self._publish_diagnosis(
+            self._publish_error(
                 patient_id,
                 request_id,
-                error="Inference already in progress. Retry in a few seconds.",
+                "Inference already in progress. Retry in a few seconds.",
+                kind="busy",
             )
             return
         try:
@@ -770,6 +918,11 @@ class MedicalAIEngine:
             )
 
             answer = self.ollama.generate(prompt)
+            if not answer or not answer.strip():
+                self._publish_error(
+                    patient_id, request_id, "Model returned an empty answer.", kind="empty"
+                )
+                return
 
             self._publish_diagnosis(
                 patient_id=patient_id,
@@ -781,12 +934,12 @@ class MedicalAIEngine:
             )
         except requests.exceptions.Timeout:
             logger.error("Inference timed out")
-            self._publish_diagnosis(
-                patient_id, request_id, error="Inference timed out. Model may be loading."
+            self._publish_error(
+                patient_id, request_id, "Inference timed out. Model may be loading.", kind="timeout"
             )
         except Exception as exc:
             logger.exception("Query failed")
-            self._publish_diagnosis(patient_id, request_id, error=str(exc))
+            self._publish_error(patient_id, request_id, str(exc), kind="error")
         finally:
             self._busy.release()
             self._publish_status("online")
@@ -799,29 +952,69 @@ class MedicalAIEngine:
 
     # -- Publication -------------------------------------------------------
 
+    def _next_seq(self, patient_id: str) -> int:
+        """Strictly increasing per patient, and still increasing across an
+        engine restart (millisecond clock floor), so consumers can discard
+        out-of-order or superseded messages."""
+        with self._seq_lock:
+            seq = max(int(time.time() * 1000), self._last_seq.get(patient_id, 0) + 1)
+            self._last_seq[patient_id] = seq
+            return seq
+
     def _publish_diagnosis(
         self,
         patient_id: str,
         request_id: str,
-        answer: str = "",
+        answer: str,
         question: str = "",
         passages: Optional[List[Dict[str, Any]]] = None,
         kiwix_url: str = "",
-        error: str = "",
     ) -> None:
+        """Publish a successful answer (retained, with expiry + safety screen).
+
+        Failures never come through here - see _publish_error.
+        """
+        now = datetime.now(timezone.utc)
+        ttl = self.cfg.diagnosis_ttl_seconds
+        stale_after = self.cfg.vitals_stale_seconds
+        latest = self.vitals.latest(patient_id)
         vitals_snapshot = {
-            k: {"value": v.value, "unit": v.unit, "age_seconds": int(v.age_seconds())}
-            for k, v in self.vitals.latest(patient_id).items()
+            k: {
+                "value": v.value,
+                "unit": v.unit,
+                "timestamp_utc": v.timestamp_utc,
+                "age_seconds": int(v.age_seconds()),
+            }
+            for k, v in latest.items()
         }
+        stale = sorted(k for k, v in vitals_snapshot.items() if v["age_seconds"] > stale_after)
+        profile = self.prompts.profile_for(patient_id)
+        safety = check_answer_safety(answer, profile)
+        seq = self._next_seq(patient_id)
         payload = {
+            "schema_version": 2,
+            "seq": seq,
             "request_id": request_id,
             "patient_id": patient_id,
-            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "timestamp_utc": now.isoformat(),
+            "expires_at_utc": (now + timedelta(seconds=ttl)).isoformat(),
+            "ttl_seconds": ttl,
             "question": question,
             "answer": answer,
-            "error": error,
             "model": self.cfg.model,
             "vitals_used": vitals_snapshot,
+            "vitals_stale": stale,
+            "vitals_missing": not vitals_snapshot,
+            "safety": safety,
+            # True when a responder must read the screen and explicitly
+            # acknowledge before treating the answer as actionable: a flagged
+            # drug, no allergy data to check against, or no data at all.
+            "requires_ack": (
+                safety["status"] in ("review_required", "no_data")
+                or not safety["allergy_data_on_file"]
+                or bool(stale)
+                or not vitals_snapshot
+            ),
             "sources": [
                 {"source": p["source"], "page": p.get("page")} for p in (passages or [])
             ],
@@ -831,9 +1024,55 @@ class MedicalAIEngine:
                 "for a clinician. Seek physician contact whenever available."
             ),
         }
-        topic = f"shtf/medical/diagnosis/{patient_id}"
+        topic = self.TOPIC_DIAGNOSIS.format(patient_id=patient_id)
         self.mqtt.publish(topic, json.dumps(payload), qos=1, retain=True)
-        logger.info("Published diagnosis to %s (request_id=%s)", topic, request_id)
+        self._arm_expiry(patient_id, seq)
+        logger.info(
+            "Published diagnosis to %s (request_id=%s seq=%s safety=%s)",
+            topic, request_id, seq, safety["status"],
+        )
+
+    def _publish_error(
+        self, patient_id: str, request_id: str, error: str, kind: str = "error"
+    ) -> None:
+        """Publish a failure notice. NOT retained: it must never replace the
+        last real answer on the diagnosis topic or be replayed to new
+        subscribers."""
+        payload = {
+            "request_id": request_id,
+            "patient_id": patient_id,
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "kind": kind,
+            "error": error,
+            "model": self.cfg.model,
+        }
+        topic = self.TOPIC_ERROR.format(patient_id=patient_id)
+        self.mqtt.publish(topic, json.dumps(payload), qos=1, retain=False)
+        logger.warning("Published AI error (%s) to %s (request_id=%s)", kind, topic, request_id)
+
+    def _arm_expiry(self, patient_id: str, seq: int) -> None:
+        """Clear the retained diagnosis once its TTL passes, unless a newer
+        one has replaced it. (Consumers must ALSO check expires_at_utc: this
+        timer does not survive an engine restart.)"""
+        old = self._expiry_timers.pop(patient_id, None)
+        if old:
+            old.cancel()
+        timer = threading.Timer(
+            self.cfg.diagnosis_ttl_seconds, self._expire_diagnosis, args=(patient_id, seq)
+        )
+        timer.daemon = True
+        self._expiry_timers[patient_id] = timer
+        timer.start()
+
+    def _expire_diagnosis(self, patient_id: str, seq: int) -> None:
+        with self._seq_lock:
+            if self._last_seq.get(patient_id) != seq:
+                return  # superseded by a newer diagnosis
+        # An empty retained payload deletes the retained message on the broker.
+        self.mqtt.publish(
+            self.TOPIC_DIAGNOSIS.format(patient_id=patient_id), "", qos=1, retain=True
+        )
+        logger.info("Cleared expired retained diagnosis for %s (seq=%s)", patient_id, seq)
 
     def _publish_status(self, state: str, **extra) -> None:
         payload = {
@@ -872,6 +1111,8 @@ class MedicalAIEngine:
         self.mqtt.loop_forever()
 
     def stop(self) -> None:
+        for t in self._expiry_timers.values():
+            t.cancel()
         self._publish_status("offline")
         self.mqtt.disconnect()
 

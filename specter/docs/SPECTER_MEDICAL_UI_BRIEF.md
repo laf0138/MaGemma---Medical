@@ -79,6 +79,8 @@ Topic `shtf/medical/diagnosis/<patient_id>`:
 
 `differential[]` (ordered, each with supporting/contradicting findings) · `red_flags[]` · `recommended_exams[]` (priority ordered) · `management[]` · `evac_threshold` · `sources[]` (title + page) · `kiwix_search_url` · `vitals_used{}` (snapshot of exactly what the model saw) · `model` · `request_id` · `timestamp_utc`
 
+Diagnosis messages also carry `schema_version`, `seq`, `expires_at_utc`/`ttl_seconds`, `vitals_stale[]`, `safety{status, hits[], allergies_on_file[]}` and `requires_ack`. **Display rules:** show the answer's age and the age of every vital it used; grey out and label an expired answer; never present an answer as actionable while `requires_ack` is true and unacknowledged; show "no allergy data on file" rather than silence when `allergy_data_on_file` is false. Failures arrive on `shtf/medical/ai/error/<patient_id>` (not retained) and must be shown as "latest request failed" without hiding or replacing the last real answer.
+
 Topic `shtf/medical/ai/status`: `state` (online / thinking / offline) · `model_loaded` · tokens/sec from the last run.
 
 ### 1.5 Cold chain (BougeRV CR22)

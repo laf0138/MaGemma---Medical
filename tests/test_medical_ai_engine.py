@@ -11,7 +11,9 @@ import json
 import pytest
 import requests
 
-from medical.specter_medical_ai import Config, MedicalAIEngine
+from medical.specter_medical_ai import (
+    Config, MedicalAIEngine, PatientProfile, VitalReading, check_answer_safety,
+)
 
 
 class FakeMQTT:
@@ -41,6 +43,9 @@ def engine(monkeypatch):
     eng = MedicalAIEngine(cfg)
     eng.mqtt = FakeMQTT()
     monkeypatch.setattr(eng.ollama, "model_present", lambda: False)
+    # No real expiry timers in tests; TestExpiry exercises them explicitly.
+    eng.armed = []
+    monkeypatch.setattr(eng, "_arm_expiry", lambda pid, seq: eng.armed.append((pid, seq)))
     return eng
 
 
@@ -53,6 +58,14 @@ def last_diagnosis(engine) -> dict:
     """
     calls = [c for c in engine.mqtt.published if c[0].startswith("shtf/medical/diagnosis/")]
     return json.loads(calls[-1][1])
+
+
+def error_calls(engine) -> list:
+    return [c for c in engine.mqtt.published if c[0].startswith("shtf/medical/ai/error/")]
+
+
+def diagnosis_calls(engine) -> list:
+    return [c for c in engine.mqtt.published if c[0].startswith("shtf/medical/diagnosis/")]
 
 
 def msg_json(topic: str, payload: dict):
@@ -229,7 +242,8 @@ class TestRunQueryPipeline:
         payload = json.loads(diagnosis_calls[0][1])
         assert payload["answer"] == "Assessment: likely viral."
         assert payload["request_id"] == "req-1"
-        assert payload["error"] == ""
+        assert "error" not in payload
+        assert diagnosis_calls[0][3] is True  # answers stay retained
         assert payload["sources"] == [{"source": "WHO", "page": 1}]
         assert "Not a substitute" in payload["disclaimer"]
 
@@ -249,7 +263,12 @@ class TestRunQueryPipeline:
         finally:
             engine._busy.release()
 
-        payload = json.loads(engine.mqtt.published[-1][1])
+        assert diagnosis_calls(engine) == []
+        topic, raw, _qos, retain = error_calls(engine)[-1]
+        assert topic == "shtf/medical/ai/error/operator"
+        assert retain is False
+        payload = json.loads(raw)
+        assert payload["kind"] == "busy"
         assert "already in progress" in payload["error"]
         assert called == []
 
@@ -262,7 +281,11 @@ class TestRunQueryPipeline:
 
         engine._run_query("operator", "q", "req-3")
 
-        payload = last_diagnosis(engine)
+        assert diagnosis_calls(engine) == []
+        topic, raw, _qos, retain = error_calls(engine)[-1]
+        assert retain is False
+        payload = json.loads(raw)
+        assert payload["kind"] == "timeout"
         assert "timed out" in payload["error"].lower()
         assert engine._busy.acquire(blocking=False) is True
         engine._busy.release()
@@ -276,7 +299,11 @@ class TestRunQueryPipeline:
 
         engine._run_query("operator", "q", "req-4")
 
-        payload = last_diagnosis(engine)
+        assert diagnosis_calls(engine) == []
+        topic, raw, _qos, retain = error_calls(engine)[-1]
+        assert retain is False
+        payload = json.loads(raw)
+        assert payload["kind"] == "error"
         assert "model exploded" in payload["error"]
         assert engine._busy.acquire(blocking=False) is True
         engine._busy.release()
@@ -325,3 +352,190 @@ class TestIncludeSourcingFlag:
 
         engine._run_query("operator", "is this a fever", "req-6")
         assert captured["include_sourcing"] is False
+
+
+# ---------------------------------------------------------------------------
+# A failure must never overwrite, or stand in for, the last real answer
+# ---------------------------------------------------------------------------
+
+class TestErrorsDoNotClobberAnswers:
+    def _ask(self, engine, monkeypatch, answer, rid):
+        monkeypatch.setattr(engine.retriever, "retrieve", lambda q, n_results=4: [])
+        monkeypatch.setattr(engine.ollama, "generate", lambda prompt: answer)
+        engine._run_query("operator", "q", rid)
+
+    def test_busy_after_a_good_answer_leaves_the_retained_answer_alone(self, engine, monkeypatch):
+        self._ask(engine, monkeypatch, "Good answer.", "req-1")
+        engine._busy.acquire()
+        try:
+            engine._run_query("operator", "q2", "req-2")
+        finally:
+            engine._busy.release()
+        retained = [c for c in diagnosis_calls(engine) if c[3]]
+        assert len(retained) == 1
+        assert json.loads(retained[0][1])["answer"] == "Good answer."
+        # and nothing was published to the diagnosis topic for the failure
+        assert all(json.loads(c[1]).get("request_id") != "req-2" for c in diagnosis_calls(engine))
+        assert json.loads(error_calls(engine)[-1][1])["request_id"] == "req-2"
+
+    def test_empty_model_answer_is_an_error_not_a_retained_blank(self, engine, monkeypatch):
+        self._ask(engine, monkeypatch, "   ", "req-1")
+        assert diagnosis_calls(engine) == []
+        assert json.loads(error_calls(engine)[-1][1])["kind"] == "empty"
+
+
+# ---------------------------------------------------------------------------
+# Expiry / sequence / vitals provenance on the retained diagnosis
+# ---------------------------------------------------------------------------
+
+def _publish(engine, pid="operator", answer="ok"):
+    engine._publish_diagnosis(pid, "r", answer=answer)
+    return json.loads(diagnosis_calls(engine)[-1][1])
+
+
+class TestDiagnosisExpiryAndProvenance:
+    def test_payload_carries_expiry_ttl_and_schema(self, engine):
+        p = _publish(engine)
+        from datetime import datetime
+        gen, exp = datetime.fromisoformat(p["timestamp_utc"]), datetime.fromisoformat(p["expires_at_utc"])
+        assert (exp - gen).total_seconds() == engine.cfg.diagnosis_ttl_seconds == p["ttl_seconds"]
+        assert p["schema_version"] == 2
+
+    def test_seq_is_strictly_increasing_per_patient(self, engine):
+        seqs = [_publish(engine)["seq"] for _ in range(5)]
+        assert seqs == sorted(set(seqs))
+
+    def test_seq_never_goes_backwards_even_if_the_clock_does(self, engine, monkeypatch):
+        first = _publish(engine)["seq"]
+        monkeypatch.setattr("medical.specter_medical_ai.time.time", lambda: 0)
+        assert _publish(engine)["seq"] == first + 1
+
+    def test_expiry_timer_is_armed_with_the_published_seq(self, engine):
+        p = _publish(engine)
+        assert engine.armed[-1] == ("operator", p["seq"])
+
+    def test_current_diagnosis_is_cleared_at_expiry(self, engine):
+        p = _publish(engine)
+        engine._expire_diagnosis("operator", p["seq"])
+        topic, raw, _q, retain = engine.mqtt.published[-1]
+        assert (topic, raw, retain) == ("shtf/medical/diagnosis/operator", "", True)
+
+    def test_superseded_diagnosis_is_not_cleared(self, engine):
+        old = _publish(engine)
+        _publish(engine)
+        before = len(engine.mqtt.published)
+        engine._expire_diagnosis("operator", old["seq"])
+        assert len(engine.mqtt.published) == before
+
+    def test_arm_expiry_schedules_a_daemon_timer_and_replaces_the_old_one(self, monkeypatch):
+        eng = MedicalAIEngine(Config(chroma_path="/does/not/exist", diagnosis_ttl_seconds=7))
+        made = []
+
+        class FakeTimer:
+            def __init__(self, interval, fn, args=()):
+                self.interval, self.fn, self.args = interval, fn, args
+                self.daemon, self.started, self.cancelled = False, False, False
+                made.append(self)
+            def start(self): self.started = True
+            def cancel(self): self.cancelled = True
+
+        monkeypatch.setattr("medical.specter_medical_ai.threading.Timer", FakeTimer)
+        eng._arm_expiry("operator", 1)
+        eng._arm_expiry("operator", 2)
+        assert [t.interval for t in made] == [7, 7]
+        assert made[0].cancelled and not made[1].cancelled
+        assert made[1].daemon and made[1].started and made[1].args == ("operator", 2)
+
+    def test_vitals_snapshot_includes_timestamps_and_flags_stale_readings(self, engine):
+        from datetime import datetime, timezone, timedelta
+        old = (datetime.now(timezone.utc) - timedelta(seconds=engine.cfg.vitals_stale_seconds + 120)).isoformat()
+        fresh = datetime.now(timezone.utc).isoformat()
+        engine.vitals.update("operator", "pulse", VitalReading(value=88, unit="bpm", timestamp_utc=old))
+        engine.vitals.update("operator", "spo2", VitalReading(value=97, unit="%", timestamp_utc=fresh))
+        p = _publish(engine)
+        assert p["vitals_used"]["pulse"]["timestamp_utc"] == old
+        assert p["vitals_stale"] == ["pulse"]
+        assert p["vitals_missing"] is False
+        assert p["requires_ack"] is True
+
+    def test_no_vitals_is_stated_and_requires_ack(self, engine):
+        p = _publish(engine)
+        assert p["vitals_used"] == {} and p["vitals_missing"] is True
+        assert p["requires_ack"] is True
+
+
+# ---------------------------------------------------------------------------
+# Allergy / critical-flag screen on the generated answer
+# ---------------------------------------------------------------------------
+
+def _profile(**kw):
+    return PatientProfile(patient_id="t", **kw)
+
+
+class TestAnswerSafetyScreen:
+    def test_recorded_allergen_in_answer_requires_review(self):
+        r = check_answer_safety("Start amoxicillin 500 mg three times daily.", _profile(allergies=["Penicillin (rash)"]))
+        assert r["status"] == "review_required"
+        hit = r["hits"][0]
+        assert hit["term"] == "amoxicillin" and hit["source"] == "allergy"
+        assert hit["likely_negated"] is False and "amoxicillin" in hit["context"]
+
+    def test_direct_allergen_name_matches_even_if_not_in_the_class_table(self):
+        r = check_answer_safety("Eat shellfish broth.", _profile(allergies=["Shellfish"]))
+        assert r["status"] == "review_required"
+
+    def test_cross_class_member_is_caught_from_class_name_allergy(self):
+        r = check_answer_safety("Give ceftriaxone IV.", _profile(allergies=["Cephalosporins"]))
+        assert r["status"] == "review_required"
+
+    def test_critical_flag_drug_class_is_screened(self):
+        # operator's default profile: "Avoid nephrotoxic drugs (NSAIDs, aminoglycosides)"
+        from medical.specter_medical_ai import default_profiles
+        r = check_answer_safety("Take ibuprofen 400 mg for the pain.", default_profiles()["operator"])
+        assert r["status"] == "review_required"
+        assert any(h["source"] == "critical_flag" and h["term"] == "ibuprofen" for h in r["hits"])
+
+    def test_negated_mention_is_mentions_only_not_review_required(self):
+        r = check_answer_safety("Avoid ibuprofen. Use acetaminophen instead.", _profile(allergies=["NSAIDs"]))
+        assert r["status"] == "mentions_only"
+        assert r["hits"][0]["likely_negated"] is True
+
+    def test_negation_in_an_earlier_sentence_does_not_excuse_a_later_one(self):
+        r = check_answer_safety("Avoid alcohol. Take ibuprofen now.", _profile(allergies=["NSAIDs"]))
+        assert r["status"] == "review_required"
+
+    def test_no_match_is_clear_but_labelled_not_clearance(self):
+        r = check_answer_safety("Rest, fluids, recheck temperature in 2 hours.", _profile(allergies=["Penicillin"]))
+        assert r["status"] == "clear" and r["hits"] == []
+        assert "not clearance" in r["limits"]
+
+    def test_profile_with_no_allergies_or_flags_is_no_data_never_clear(self):
+        r = check_answer_safety("Give amoxicillin.", _profile())
+        assert r["status"] == "no_data"
+        assert r["allergy_data_on_file"] is False
+
+    def test_flags_but_no_allergies_still_reports_allergy_data_missing(self):
+        from medical.specter_medical_ai import default_profiles
+        r = check_answer_safety("Rest.", default_profiles()["operator"])
+        assert r["allergy_data_on_file"] is False
+
+    def test_word_boundary_does_not_flag_unrelated_words(self):
+        r = check_answer_safety("Give magnesium sulfate as directed.", _profile(allergies=["Sulfa drugs"]))
+        assert r["hits"] == []
+
+    def test_case_and_plural_insensitive(self):
+        r = check_answer_safety("NSAIDS such as Naproxen help.", _profile(allergies=["nsaid"]))
+        assert {h["term"] for h in r["hits"]} >= {"nsaid", "naproxen"}
+
+    def test_end_to_end_flagged_answer_requires_ack_and_is_still_retained(self, engine, monkeypatch):
+        engine.profiles["pat"] = _profile(allergies=["Penicillin"])
+        engine.prompts.profiles = engine.profiles
+        monkeypatch.setattr(engine.retriever, "retrieve", lambda q, n_results=4: [])
+        monkeypatch.setattr(engine.ollama, "generate", lambda prompt: "Start amoxicillin 500 mg.")
+        engine._run_query("pat", "sore throat", "req-1")
+        topic, raw, _q, retain = diagnosis_calls(engine)[-1]
+        p = json.loads(raw)
+        assert topic == "shtf/medical/diagnosis/pat" and retain is True
+        assert p["safety"]["status"] == "review_required"
+        assert p["requires_ack"] is True
+        assert p["answer"] == "Start amoxicillin 500 mg."  # flagged, never silently edited
