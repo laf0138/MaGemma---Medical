@@ -13,6 +13,18 @@ your behalf, so do not expose it to the internet or to people you don't trust.
 """
 import argparse
 import os
+import anthropic
+from dotenv import load_dotenv
+
+load_dotenv()
+
+def _get_anthropic_client():
+    key = os.environ.get("ANTHROPIC_API_KEY")
+    if not key:
+        raise RuntimeError("ANTHROPIC_API_KEY is not set in .env")
+    return anthropic.Anthropic(api_key=key)
+
+import os
 import time
 from collections import deque
 from pathlib import Path
@@ -79,6 +91,29 @@ def create_app(extract=importer.extract, allowed_hosts=None, rate_per_minute=30)
             app.logger.exception("import failed")
             return jsonify(ok=False, error="Something went wrong reading that link.",
                            hint="Paste the recipe text instead."), 500
+
+    @app.post("/api/ai")
+    def ai_proxy():
+        data = request.get_json(silent=True) or {}
+        prompt = data.get("prompt")
+        system = data.get("system", "You are a helpful recipe assistant.")
+        if not prompt:
+            return jsonify({"error": "Missing prompt"}), 400
+
+        try:
+            client = _get_anthropic_client()
+            response = client.messages.create(
+                model="claude-haiku-5-5",
+                max_tokens=4000,
+                system=system,
+                messages=[{"role": "user", "content": prompt}],
+            )
+            text_content = "".join([block.text for block in response.content if block.type == "text"])
+            return jsonify({"text": text_content})
+        except anthropic.AuthenticationError:
+            return jsonify({"error": "Invalid Anthropic API key"}), 401
+        except Exception as e:
+            return jsonify({"error": str(e)}), 500
 
     @app.post("/api/parse")
     def api_parse():
