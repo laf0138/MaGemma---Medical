@@ -96,9 +96,10 @@ def create_app(extract=importer.extract, allowed_hosts=None, rate_per_minute=30)
     def ai_proxy():
         data = request.get_json(silent=True) or {}
         prompt = data.get("prompt")
+        messages = data.get("messages")
         system = data.get("system", "You are a helpful recipe assistant.")
-        if not prompt:
-            return jsonify({"error": "Missing prompt"}), 400
+        if not prompt and not messages:
+            return jsonify({"error": "Missing prompt or messages"}), 400
 
         try:
             client = _get_anthropic_client()
@@ -106,7 +107,7 @@ def create_app(extract=importer.extract, allowed_hosts=None, rate_per_minute=30)
                 model="claude-haiku-5-5",
                 max_tokens=4000,
                 system=system,
-                messages=[{"role": "user", "content": prompt}],
+                messages=messages if messages else [{"role": "user", "content": prompt}],
             )
             text_content = "".join([block.text for block in response.content if block.type == "text"])
             return jsonify({"text": text_content})
