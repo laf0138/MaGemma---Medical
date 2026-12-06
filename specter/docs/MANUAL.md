@@ -449,8 +449,7 @@ Everything in SPECTER is this table. If you understand it, you can extend the sy
 | `shtf/medical/vitals/<pid>` | pub | Full snapshot: all readings + timestamps |
 | `shtf/medical/vitals/<pid>/<type>` | pub | Single reading (dashboard cards) |
 | `shtf/medical/query/<pid>` | sub | `{"query": "...", "request_id": "..."}` |
-| `shtf/medical/diagnosis/<pid>` | pub | Successful AI answers only (retained): `seq`, `expires_at_utc`, `vitals_used` (+ timestamps, `vitals_stale`), `safety` (allergy/critical-flag screen), `requires_ack`, sources. Cleared by the engine at expiry; consumers must also check `expires_at_utc` |
-| `shtf/medical/ai/error/<pid>` | pub | Busy / timeout / empty / failure notices (`kind`, `error`, `request_id`). Not retained |
+| `shtf/medical/diagnosis/<pid>` | pub | AI output + `vitals_used` + sources (retained) |
 | `shtf/medical/profile/<pid>` | sub | Update standing patient profile |
 | `shtf/medical/ai/status` | pub | `online` / `thinking` / `offline` |
 

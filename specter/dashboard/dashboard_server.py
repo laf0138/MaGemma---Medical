@@ -73,9 +73,6 @@ STATE: dict = {
     "alarms": [],
     "system": {"uptime": 0, "version": VERSION},
     "mqtt_connected": False,
-    # Medical AI: last real answer per patient, last failure per patient, and
-    # engine status. Kept separate so a failure never replaces an answer.
-    "medical_ai": {"diagnosis": {}, "errors": {}, "status": {}},
 }
 STATE_LOCK = threading.Lock()
 
@@ -168,9 +165,6 @@ class DashboardMQTT:
         "shtf/system/thermal":  "_on_thermal",
         "shtf/system/alarm":    "_on_alarm",
         "shtf/system/state":    "_on_system_state",
-        "shtf/medical/diagnosis/+": "_on_diagnosis",
-        "shtf/medical/ai/error/+":  "_on_ai_error",
-        "shtf/medical/ai/status":   "_on_ai_status",
     }
 
     def __init__(self, broker: str, port: int,
@@ -271,49 +265,6 @@ class DashboardMQTT:
         with STATE_LOCK:
             if isinstance(data, dict):
                 STATE["system"].update(data)
-
-    def _on_diagnosis(self, topic: str, data):
-        """Last real AI answer for a patient (retained upstream).
-
-        An empty payload is the engine clearing an expired retained message.
-        Anything with an older/equal `seq` than what we hold is dropped, so a
-        replayed or out-of-order message can't roll the display back. The
-        answer is passed through verbatim: the client decides expired/stale
-        from expires_at_utc and vitals timestamps, and must render it as text.
-        """
-        patient = topic.split("/")[-1]
-        if data in ("", None):
-            with STATE_LOCK:
-                STATE["medical_ai"]["diagnosis"].pop(patient, None)
-            self._push("ai_diagnosis", {"patient": patient, "diagnosis": None})
-            return
-        if not isinstance(data, dict) or not isinstance(data.get("answer"), str):
-            log.warning("Ignoring malformed diagnosis payload on %s", topic)
-            return
-        with STATE_LOCK:
-            held = STATE["medical_ai"]["diagnosis"].get(patient)
-            seq = data.get("seq")
-            if held and isinstance(seq, int) and isinstance(held.get("seq"), int) and seq <= held["seq"]:
-                return
-            STATE["medical_ai"]["diagnosis"][patient] = data
-        self._push("ai_diagnosis", {"patient": patient, "diagnosis": data})
-
-    def _on_ai_error(self, topic: str, data):
-        """Latest AI failure (busy/timeout/...). Never touches the diagnosis."""
-        patient = topic.split("/")[-1]
-        if not isinstance(data, dict):
-            return
-        entry = {"time": time.time(), "data": data}
-        with STATE_LOCK:
-            STATE["medical_ai"]["errors"][patient] = entry
-        self._push("ai_error", {"patient": patient, **entry})
-
-    def _on_ai_status(self, topic: str, data):
-        if not isinstance(data, dict):
-            return
-        with STATE_LOCK:
-            STATE["medical_ai"]["status"] = data
-        self._push("ai_status", data)
 
     def _on_message(self, client, userdata, msg):
         topic = msg.topic

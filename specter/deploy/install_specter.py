@@ -76,7 +76,6 @@ MQTT_SERVICES: dict[str, dict] = {
             ("read", "shtf/medical/profile/#"),
             ("write", "shtf/medical/diagnosis/#"),
             ("write", "shtf/medical/ai/status"),
-            ("write", "shtf/medical/ai/error/#"),
         ],
     },
     "medical_hub": {

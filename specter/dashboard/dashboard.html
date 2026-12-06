@@ -57,7 +57,7 @@
   #main {
     display: grid;
     grid-template-columns: 260px 1fr 220px;
-    grid-template-rows: 1fr 1fr minmax(190px, 1.1fr);
+    grid-template-rows: 1fr 1fr;
     gap: 6px;
     padding: 6px;
     overflow: hidden;
@@ -110,24 +110,6 @@
   /* ── Right: RX / TX / Alarms ── */
   #panel-rx     { grid-column:3; grid-row:1; }
   #panel-alarms { grid-column:3; grid-row:2; }
-
-  /* ── Bottom: AI assessment (full width, scrolls) ── */
-  #panel-ai { grid-column:1 / -1; grid-row:3; }
-  #panel-ai .panel-body { overflow-y: auto; }
-  .ai-card { border:1px solid var(--border); border-radius:3px; padding:6px 8px; margin-bottom:6px; }
-  .ai-card.expired { opacity:.45; border-style:dashed; }
-  .ai-card.needack { border-color: var(--warn); }
-  .ai-card.flagged { border-color: var(--danger); }
-  .ai-head { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:4px; }
-  .ai-banner { font-size:11px; padding:3px 6px; margin:3px 0; border-radius:2px; }
-  .ai-banner.danger { background:rgba(255,51,64,.15); color:var(--danger); border:1px solid var(--danger); }
-  .ai-banner.warn   { background:rgba(255,170,0,.15); color:var(--warn);   border:1px solid var(--warn); }
-  .ai-banner.dim    { background:rgba(74,96,112,.15); color:var(--text);   border:1px solid var(--dim); }
-  .ai-answer { white-space:pre-wrap; font-size:12px; line-height:1.45; margin:4px 0; }
-  .ai-answer.unack { opacity:.6; }
-  .ai-vitals { font-size:11px; color:var(--dim); }
-  .ai-vitals .stale { color:var(--warn); }
-  .ai-card button { background:transparent; color:var(--accent); border:1px solid var(--accent); padding:3px 8px; font:inherit; font-size:11px; cursor:pointer; }
 
   /* ── Pi status rows ── */
   .pi-row {
@@ -337,14 +319,6 @@
     <div class="panel-title">ALARMS <span class="badge badge-dim" id="alarm-count">0</span></div>
     <div class="panel-body" style="padding:0 4px;">
       <div id="alarm-list"><div style="color:var(--dim);padding:8px;font-size:11px;">No alarms</div></div>
-    </div>
-  </div>
-
-  <!-- AI assessment -->
-  <div class="panel" id="panel-ai">
-    <div class="panel-title">AI ASSESSMENT <span class="badge badge-dim" id="ai-badge">NO ANSWER</span></div>
-    <div class="panel-body" id="ai-body">
-      <div style="color:var(--dim);font-size:11px;">No AI answer received. Offline decision support for a trained responder; not a substitute for a clinician.</div>
     </div>
   </div>
 
@@ -559,10 +533,6 @@ socket.on('alarm', (entry) => {
   addAlarm(entry.data, entry.time * 1000);
 });
 
-socket.on('ai_diagnosis', (d) => { setDiagnosis(d.patient, d.diagnosis); });
-socket.on('ai_error',     (d) => { aiErr[d.patient] = d; renderAI(); });
-socket.on('ai_status',    (d) => { aiStatus = d || {}; renderAI(); });
-
 socket.on('mqtt_status', (data) => {
   setMqttStatus(data.connected);
 });
@@ -590,15 +560,6 @@ function applyFullState(state) {
   (state.alarms || []).forEach(a => addAlarm(a.data, a.time * 1000));
   // MQTT broker connection status
   setMqttStatus(!!state.mqtt_connected);
-  // AI assessment: replace (not merge) so a reconnect can't resurrect an
-  // answer the engine has since cleared.
-  const mai = state.medical_ai || {};
-  Object.keys(aiDiag).forEach(k => delete aiDiag[k]);
-  Object.entries(mai.diagnosis || {}).forEach(([p, d]) => { aiDiag[p] = d; });
-  Object.keys(aiErr).forEach(k => delete aiErr[k]);
-  Object.entries(mai.errors || {}).forEach(([p, e]) => { aiErr[p] = { patient: p, ...e }; });
-  aiStatus = mai.status || {};
-  renderAI();
 }
 
 const PI_MAP = { 'pi1':'pi1','master':'pi1','pi2':'pi2','pi3':'pi3','pi4':'pi4' };
@@ -735,145 +696,6 @@ function addAlarm(data, sourceTimeMs) {
   // Trim to 50
   while (list.children.length > 50) list.removeChild(list.lastChild);
 }
-
-// ─── AI assessment ────────────────────────────────────────────────────────────
-// Everything from the engine is untrusted text: build with textContent only.
-// A diagnosis is the last REAL answer. Failures arrive separately (aiErr) and
-// never replace it - but the operator is told when the newest request failed,
-// because the answer on screen is then NOT a response to it.
-const aiDiag = {};
-const aiErr = {};
-let aiStatus = {};
-const aiAcked = new Set();
-try { JSON.parse(sessionStorage.getItem('aiAcked') || '[]').forEach(k => aiAcked.add(k)); } catch (e) {}
-const aiKey = (p, d) => `${p}|${d.seq}|${d.request_id}`;
-
-function setDiagnosis(patient, d) {
-  if (d) aiDiag[patient] = d; else delete aiDiag[patient];
-  renderAI();
-}
-
-function ackDiagnosis(patient) {
-  const d = aiDiag[patient];
-  if (!d) return;
-  aiAcked.add(aiKey(patient, d));
-  try { sessionStorage.setItem('aiAcked', JSON.stringify([...aiAcked].slice(-50))); } catch (e) {}
-  renderAI();
-}
-
-function fmtAge(sec) {
-  if (sec < 0) return 'in the future';
-  if (sec < 90) return `${Math.round(sec)}s ago`;
-  if (sec < 5400) return `${Math.round(sec / 60)}m ago`;
-  return `${(sec / 3600).toFixed(1)}h ago`;
-}
-
-function aiEl(tag, cls, text) {
-  const e = document.createElement(tag);
-  if (cls) e.className = cls;
-  if (text !== undefined) e.textContent = text;
-  return e;
-}
-
-function renderAI() {
-  const body = document.getElementById('ai-body');
-  const badge = document.getElementById('ai-badge');
-  const patients = [...new Set([...Object.keys(aiDiag), ...Object.keys(aiErr)])];
-  body.replaceChildren();
-  if (!patients.length) {
-    body.append(aiEl('div', '', 'No AI answer received. Offline decision support for a trained responder; not a substitute for a clinician.'));
-    badge.textContent = 'NO ANSWER'; badge.className = 'badge badge-dim';
-    return;
-  }
-  let worst = 'ok';
-  const rank = { ok: 0, warn: 1, danger: 2 };
-  const bump = (l) => { if (rank[l] > rank[worst]) worst = l; };
-
-  patients.sort().forEach(patient => {
-    const d = aiDiag[patient];
-    const err = aiErr[patient];
-    const card = aiEl('div', 'ai-card');
-    const head = aiEl('div', 'ai-head');
-    head.append(aiEl('b', '', patient.toUpperCase()));
-    card.append(head);
-
-    if (d) {
-      const gen = Date.parse(d.timestamp_utc);
-      const exp = Date.parse(d.expires_at_utc);
-      const now = Date.now();
-      const ageSec = isNaN(gen) ? NaN : (now - gen) / 1000;
-      const expired = isNaN(exp) ? true : now > exp;   // no/invalid expiry => treat as expired
-      const safety = d.safety || {};
-      const flagged = safety.status === 'review_required';
-      const acked = aiAcked.has(aiKey(patient, d));
-      const needAck = !expired && d.requires_ack !== false && !acked;
-      if (expired) card.classList.add('expired');
-      else if (flagged) card.classList.add('flagged');
-      else if (needAck) card.classList.add('needack');
-
-      head.append(aiEl('span', 'ai-vitals',
-        isNaN(ageSec) ? 'generated: unknown time' : `generated ${new Date(gen).toISOString().substr(11, 8)} UTC · ${fmtAge(ageSec)}`));
-      if (expired) { head.append(aiEl('span', 'badge badge-dim', 'EXPIRED')); }
-      else if (flagged) { head.append(aiEl('span', 'badge badge-danger', 'ALLERGY / FLAG REVIEW')); bump('danger'); }
-      else if (needAck) { head.append(aiEl('span', 'badge badge-warn', 'ACK REQUIRED')); bump('warn'); }
-      else { head.append(aiEl('span', 'badge badge-ok', 'ACKNOWLEDGED')); }
-
-      if (expired) card.append(aiEl('div', 'ai-banner dim', 'EXPIRED: the vitals behind this answer are out of date. Do not act on it; ask again.'));
-      if (!isNaN(ageSec) && ageSec < -60) card.append(aiEl('div', 'ai-banner warn', 'Answer is timestamped in the future: clock skew between nodes. Expiry cannot be trusted.'));
-      if (err && !expired && Date.parse(err.data && err.data.timestamp_utc) > gen) {
-        card.append(aiEl('div', 'ai-banner danger', `Your latest request FAILED (${(err.data && err.data.kind) || 'error'}). The answer below is from an EARLIER question, not a reply to it.`));
-        bump('danger');
-      }
-
-      // Safety screen
-      if (safety.status === 'no_data' || safety.allergy_data_on_file === false) {
-        card.append(aiEl('div', 'ai-banner warn', 'NO ALLERGY DATA ON FILE for this patient: allergies are UNKNOWN. Confirm verbally before any drug.'));
-      } else {
-        card.append(aiEl('div', 'ai-vitals', 'Allergies on file: ' + (safety.allergies_on_file || []).join('; ')));
-      }
-      (safety.hits || []).forEach(h => {
-        const neg = h.likely_negated ? ' (appears to be advising against it)' : '';
-        card.append(aiEl('div', 'ai-banner ' + (h.likely_negated ? 'warn' : 'danger'),
-          `Mentions "${h.matched}" - ${h.source === 'allergy' ? 'ALLERGY' : 'critical flag'}: ${h.origin}${neg}. …${h.context}…`));
-      });
-      if (safety.status === 'clear' && safety.allergy_data_on_file) {
-        card.append(aiEl('div', 'ai-vitals', 'Keyword screen found no flagged drug. This is not clearance (list is not exhaustive).'));
-      }
-
-      // Vitals the model saw, with their own ages
-      const used = d.vitals_used || {};
-      const vitals = aiEl('div', 'ai-vitals', 'Vitals used: ');
-      const keys = Object.keys(used);
-      if (!keys.length) vitals.append(aiEl('span', 'stale', 'NONE - the model saw no vitals.'));
-      keys.forEach((k, i) => {
-        const v = used[k] || {};
-        const stale = (d.vitals_stale || []).includes(k);
-        const s = aiEl('span', stale ? 'stale' : '', `${k} ${v.value}${v.unit ? ' ' + v.unit : ''} (${fmtAge(v.age_seconds || 0)}${stale ? ', STALE' : ''})`);
-        vitals.append(s, i < keys.length - 1 ? '; ' : '');
-      });
-      card.append(vitals);
-
-      card.append(aiEl('div', 'ai-answer' + (needAck ? ' unack' : ''), d.answer));
-      if (d.disclaimer) card.append(aiEl('div', 'ai-vitals', d.disclaimer));
-      if (needAck) {
-        const b = aiEl('button', '', 'I HAVE REVIEWED THE FLAGS, ALLERGIES AND VITALS');
-        b.addEventListener('click', () => ackDiagnosis(patient));
-        card.append(b);
-      }
-      if (expired) bump('warn');
-    } else if (err) {
-      card.append(aiEl('div', 'ai-banner danger', `No answer available. Latest request failed (${(err.data && err.data.kind) || 'error'}): ${(err.data && err.data.error) || ''}`));
-      bump('danger');
-    }
-    body.append(card);
-  });
-
-  const text = { ok: 'ANSWER', warn: 'REVIEW', danger: 'CHECK' }[worst];
-  badge.textContent = text;
-  badge.className = 'badge ' + { ok: 'badge-ok', warn: 'badge-warn', danger: 'badge-danger' }[worst];
-}
-// Expiry and "x ago" must advance without new traffic.
-setInterval(renderAI, 5000);
 
 // ─── Manual RX trigger ────────────────────────────────────────────────────────
 function triggerRX() {

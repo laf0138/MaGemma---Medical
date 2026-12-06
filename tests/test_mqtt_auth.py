@@ -22,7 +22,6 @@ username_pw_set having been applied to the client object, not on the
 """
 import json
 import logging
-import os
 
 import pytest
 
@@ -331,15 +330,3 @@ class TestMqttClientCompatFallback:
         client = mod._mqtt_client("test-client-id")
         assert isinstance(client, _Paho1xStubClient)
         assert client.client_id == "test-client-id"
-
-
-class TestMedicalAiAclCoversErrorTopic:
-    """The engine publishes failures to shtf/medical/ai/error/<pid>; without a
-    matching write ACL the broker would silently drop them."""
-
-    def test_install_script_grants_write_on_error_topic(self):
-        src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                                "specter", "deploy", "install_specter.py")).read()
-        block = src[src.index('"medical_ai": {'):src.index('"medical_hub": {')]
-        assert '("write", "shtf/medical/ai/error/#")' in block
-        assert '("write", "shtf/medical/diagnosis/#")' in block
