@@ -106,7 +106,42 @@ input[type=checkbox]{width:20px;height:20px;accent-color:var(--accent);flex:0 0 
 <div id="modals"></div>
 <script>
 "use strict";
-if (typeof claude === 'undefined') window.claude = { use: async () => null }; // standalone copy: no claude.ai capabilities
+if (typeof claude === 'undefined') {
+  window.claude = {
+    use: async (capability) => {
+      if (capability !== 'sample') return null;
+      
+      const sampleFn = async (messages, opts = {}) => {
+        const res = await fetch('/api/ai', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ messages: messages }),
+        });
+        const data = await res.json();
+        if (data.error) throw new Error(data.error);
+        return { text: data.text };
+      };
+      
+      sampleFn.json = async (prompt, opts = {}) => {
+        const res = await fetch('/api/ai', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            prompt: prompt,
+            system: 'You are a recipe assistant. Return only valid JSON when asked for JSON.',
+          }),
+        });
+        const data = await res.json();
+        if (data.error) throw new Error(data.error);
+        const cleanText = data.text.replace(/```json/g, '').replace(/```/g, '').trim();
+        return JSON.parse(cleanText);
+      };
+      
+      sampleFn.limits = async () => ({ ok: true });
+      return sampleFn;
+    },
+  };
+} // standalone copy: no claude.ai capabilities
 /* ---------- helpers ---------- */
 const $ = s => document.querySelector(s);
 function h(tag, p, ...kids) {
@@ -422,7 +457,7 @@ function openRecipe(id) {
         h('button', { class: 'btn', text: '🛒 Add to list', onclick: () => { pantrySkipped = 0; const n = addToGrocery(r, f); toast(n + ' items added to groceries' + (pantrySkipped ? ' (' + pantrySkipped + ' pantry staples skipped)' : '')); } }),
         h('button', { class: 'btn', text: '📅 Plan', onclick: () => addToPlan(r) }),
         h('button', { class: 'btn', text: 'Share', onclick: () => showText('Share recipe', recipeText(r, sys)) }),
-        h('button', { class: 'btn', text: 'Printable', onclick: () => saveFile(slug(r.title) + '.html', recipeHtml(r, f, sys), 'text/html') }),
+        h('button', { class: 'btn', text: 'Printable', onclick: () => { const w = window.open('', '_blank'); w.document.write(recipeHtml(r, f, sys)); w.document.close(); setTimeout(() => w.print(), 250); } }),
         h('button', { class: 'btn', text: 'Translate', onclick: () => translateDlg(r, m) }),
         h('button', { class: 'btn', text: 'Edit', onclick: () => { m.close(); openEditor(r); } }),
         h('button', { class: 'btn danger', text: 'Delete', onclick: () => confirmBox('Delete "' + r.title + '"? You can restore it from More → Recently deleted for 30 days.', () => { r.deleted = Date.now(); state.trash.unshift(r); state.recipes = state.recipes.filter(x => x !== r); for (const d of Object.values(state.plan)) for (const k in d) d[k] = d[k].filter(x => x !== r.id); save(); m.close(); render(); }) })),
@@ -461,15 +496,14 @@ function openRecipe(id) {
 
 /* ---------- cook mode ---------- */
 function cookMode(r, servings) {
-  let n = 0, timers = [], showIng = false, wake = null;
+  let timers = [], showIng = false, wake = null;
   const f = servings / (r.servings || 1);
   const ov = h('div', { class: 'cook' });
   document.body.append(ov);
   try { navigator.wakeLock && navigator.wakeLock.request('screen').then(w => wake = w).catch(() => {}); } catch (e) {}
   const stop = () => { clearInterval(iv); window.removeEventListener('keydown', key, true); ov.remove(); try { wake && wake.release(); } catch (e) {} };
-  const key = e => { if (e.key === 'ArrowRight') go(1); else if (e.key === 'ArrowLeft') go(-1); else if (e.key === 'Escape') { e.stopPropagation(); stop(); } };
+  const key = e => { if (e.key === 'Escape') { e.stopPropagation(); stop(); } };
   window.addEventListener('keydown', key, true);
-  const go = d => { n = Math.max(0, Math.min(r.steps.length - 1, n + d)); draw(); };
   const fmtT = s => { s = Math.max(0, Math.ceil(s)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
   const iv = setInterval(() => {
     let changed = false;
@@ -481,16 +515,40 @@ function cookMode(r, servings) {
     while ((m = re.exec(s))) { const v = parseFloat(m[2] || m[1]); const hr = /^h/i.test(m[3]); out.push({ label: m[0], sec: v * (hr ? 3600 : 60) }); }
     return out;
   }
+  
+  const svgHat = `<svg viewBox="0 0 24 24" width="36" height="36" stroke="#d86c44" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round" style="margin-bottom: -8px;"><path d="M6 13.87A4 4 0 0 1 7.41 6a5.11 5.11 0 0 1 1.05-1.54 5 5 0 0 1 7.08 0A5.11 5.11 0 0 1 16.59 6 4 4 0 0 1 18 13.87V21H6Z"/><line x1="6" y1="17" x2="18" y2="17"/></svg>`;
+
   function draw() {
-    ov.replaceChildren();
-    const step = r.steps[n];
-    ov.append(h('div', { class: 'row' }, h('b', { class: 'grow', text: r.title }), h('button', { class: 'btn sm', text: showIng ? 'Hide ingredients' : 'Ingredients', onclick: () => { showIng = !showIng; draw(); } }), h('button', { class: 'btn sm', text: 'Exit', onclick: stop })),
-      showIng ? h('div', { class: 'card', style: 'max-height:36vh;overflow:auto' }, r.ingredients.map(i => h('div', { class: isHead(i) ? 'ing head' : 'ing', text: isHead(i) ? i.name : ingText(i, f, state.units) }))) : null,
-      h('div', { class: 'small muted', text: r.steps.length ? `Step ${n + 1} of ${r.steps.length}` : 'No steps' }),
-      h('div', { class: 'big' }, step ? stepNodes(step, r, f) : 'This recipe has no steps yet.'),
-      h('div', null, step ? durations(step).map(d => h('button', { class: 'btn sm', style: 'margin-right:6px', text: '⏲ ' + d.label, onclick: () => { timers.push({ id: uid(), label: d.label, end: Date.now() + d.sec * 1000, fin: false }); draw(); } })) : null),
-      h('div', null, timers.map(t => h('span', { class: 'timer' + (t.fin ? ' fin' : '') }, t.label, ' · ', t.fin ? 'Done!' : h('b', { 'data-t': t.id, text: fmtT((t.end - Date.now()) / 1000) }), h('button', { class: 'btn sm', text: '×', onclick: () => { timers = timers.filter(x => x !== t); draw(); } })))),
-      h('div', { class: 'row' }, h('button', { class: 'btn grow', text: '← Back', disabled: n === 0, onclick: () => go(-1) }), h('button', { class: 'btn pri grow', text: n >= r.steps.length - 1 ? 'Done' : 'Next →', onclick: () => n >= r.steps.length - 1 ? stop() : go(1) })));
+    const children = [
+      h('div', { class: 'row', style: 'position:sticky; top:0; background:#f7f6f2; z-index:10; padding-bottom:10px; border-bottom:1px solid #e0ded9; margin-bottom:20px;' }, 
+        h('div', { class: 'grow', style: 'display:flex; align-items:center; gap:10px;' }, 
+          h('div', { style: 'font-size:1.8rem;' }, '👨‍🍳'), 
+          h('b', { text: r.title, style: 'font-size:1.4rem;' })
+        ),
+        h('button', { class: 'btn sm', text: showIng ? 'Hide ingredients' : 'Ingredients', onclick: () => { showIng = !showIng; draw(); } }), 
+        h('button', { class: 'btn sm', text: 'Exit', onclick: stop })
+      ),
+      showIng ? h('div', { class: 'card', style: 'max-height:40vh;overflow:auto; margin-bottom:20px;' }, r.ingredients.map(i => h('div', { class: isHead(i) ? 'ing head' : 'ing', text: isHead(i) ? i.name : ingText(i, f, state.units) }))) : null,
+      
+      h('div', { style: 'display:flex; flex-direction:column; gap:24px;' },
+        r.steps.map((step, idx) => {
+          return h('div', { style: 'display:flex; gap:16px; align-items:flex-start;' },
+            h('div', { style: 'font-size:1.5rem; font-weight:bold; color:#888; min-width:30px; text-align:right; padding-top:2px;', text: (idx+1) + '.' }),
+            h('div', { style: 'flex:1; font-size:1.2rem; line-height:1.5;' },
+              h('div', null, stepNodes(step, r, f)),
+              durations(step).length ? h('div', { style: 'margin-top:10px;' }, durations(step).map(d => h('button', { class: 'btn sm', style: 'margin-right:6px', text: '⏲ ' + d.label, onclick: () => { timers.push({ id: uid(), label: d.label, end: Date.now() + d.sec * 1000, fin: false }); draw(); } }))) : null
+            )
+          );
+        })
+      ),
+      
+      h('div', { style: 'margin-top:40px; padding:20px; background:#fff; border-radius:12px; border:1px solid #e0ded9;' }, 
+        h('h4', { text: 'Active Timers', style: 'margin-top:0;' }),
+        timers.length ? timers.map(t => h('div', { style: 'font-size:1.2rem; margin-bottom:10px;' }, t.label, ' · ', t.fin ? 'Done!' : h('b', { 'data-t': t.id, text: fmtT((t.end - Date.now()) / 1000) }), h('button', { class: 'btn sm', style: 'margin-left:10px;', text: '×', onclick: () => { timers = timers.filter(x => x !== t); draw(); } }))) : h('p', { class: 'muted', text: 'No active timers.' })
+      )
+    ].filter(Boolean);
+
+    ov.replaceChildren(...children);
   }
   draw();
 }
@@ -532,7 +590,7 @@ function openEditor(r0, isNew) {
 }
 function openImport() {
   const imgs = [];                 // screenshots: pasted, dropped or chosen
-  let busy = false, link = '';
+  let busy = false, link = '', server = false;   // server: the link importer is running
   const MAXIMG = 6;
   const txt = h('textarea', { class: 'dropta', placeholder: 'Paste here (Ctrl/⌘+V): a recipe caption or text, a screenshot, or a link. You can also drop image files.' });
   const thumbs = h('div', { class: 'thumbs' });
@@ -559,7 +617,8 @@ function openImport() {
     const t = txt.value.trim();
     const m = t.match(/https?:\/\/[^\s]+/i);
     if (m) link = m[0];
-    if (m && t === m[0]) {   // only a link was pasted: it can't be read from here, so say exactly what to do
+    if (m && t === m[0] && server) { txt.value = ''; importLink(m[0]); return; }
+    if (m && t === m[0]) {   // only a link was pasted and there's no importer: say exactly what to do
       txt.value = '';
       setHint('Links can\'t be read from this page. Open the post, then ', h('b', { text: 'screenshot the recipe' }), ' (caption and ingredients) and paste or drop the screenshot here. The link is saved as the source. ',
         httpsUrl(link) ? h('a', { href: link, target: '_blank', rel: 'noopener noreferrer', text: 'Open link ↗' }) : null);
@@ -580,12 +639,36 @@ function openImport() {
     else { const t = dt.getData('text'); if (t) { txt.value = (txt.value ? txt.value + '\n' : '') + t; onText(); } }
   });
 
+  async function serverCall(path, body) {
+    let res;
+    try { res = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }); }
+    catch (e) { throw new Error('The importer isn\'t reachable'); }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) throw new Error([data.error || 'Import failed', data.hint].filter(Boolean).join(' '));
+    return data;
+  }
+  async function importLink(url) {
+    busy = true; refresh(); hint.style.color = ''; setHint('Reading the link…');
+    try {
+      const d = await serverCall('api/import', { url });
+      m.close(); openEditor(recipeFromAi(d.recipe, d.canonical_url || url), true);
+      toast(d.warnings && d.warnings.length ? d.warnings[0] : 'Imported from the link. Check it, then Save');
+    } catch (e) {
+      busy = false; refresh(); hint.style.color = '#c0392b';
+      setHint(String(e.message).replace(/\s+$/, ''));
+    }
+  }
+
   async function run() {
     const text = txt.value.trim();
     if (!text && !imgs.length) return;
     busy = true; refresh(); hint.style.color = ''; setHint('Reading the recipe… this takes 10–20 seconds.');
     try {
-      const out = await aiImport(text.slice(0, 30000), imgs.map(x => x.blob), true);
+      let out;
+      if (await getSample()) out = await aiImport(text.slice(0, 30000), imgs.map(x => x.blob), true);
+      else if (server && !imgs.length) out = (await serverCall('api/parse', { text })).recipe;
+      else if (server) throw new Error('Screenshots need the claude.ai version (AI). Paste the text instead');
+      else throw new Error('AI is unavailable in this view');
       if (!out || out.error) throw new Error(out && out.error ? out.error : 'No recipe found');
       const list = (Array.isArray(out.recipes) ? out.recipes : [out]).filter(x => x && typeof x === 'object').slice(0, 10);
       if (!list.length) throw new Error('No recipe found');
@@ -607,7 +690,11 @@ function openImport() {
     h('div', { class: 'row', style: 'margin-top:12px' }, h('button', { class: 'btn sm', text: 'Type it in myself instead', onclick: () => { m.close(); openEditor(null); } }))),
     { onclose: () => imgs.forEach(x => URL.revokeObjectURL(x.url)) });
   txt.focus();
-  getSample().then(sm => { if (!sm) banner.textContent = 'AI import isn\'t available in this copy of Recipe Box. Use "Type it in myself", or open the claude.ai version.'; });
+  Promise.all([getSample(), fetch('api/health').then(r => r.ok ? r.json() : null).catch(() => null)]).then(([sm, hl]) => {
+    server = !!(hl && hl.ok);
+    if (server) txt.placeholder = 'Paste a link, or a recipe caption / text. Links are read by the importer running on this computer.';
+    if (!sm) banner.textContent = server ? 'Links and pasted text work here. Screenshots need AI (the claude.ai version).' : 'No importer or AI is available in this copy. Use "Type it in myself", or run server.py.';
+  });
 }
 
 /* ---------- step highlights, print, translate, magic plan ---------- */
@@ -749,6 +836,7 @@ function vPlan() {
     h('div', { class: 'row', style: 'margin-bottom:10px' }, h('button', { class: 'btn sm', text: '←', onclick: () => { ui.weekOff--; render(); } }), h('b', { class: 'grow', style: 'text-align:center', text: days[0].toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ' – ' + days[6].toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) }),
       h('button', { class: 'btn sm', text: 'Today', onclick: () => { ui.weekOff = 0; render(); } }), h('button', { class: 'btn sm', text: '→', onclick: () => { ui.weekOff++; render(); } })),
     h('button', { class: 'btn pri', style: 'margin:0 8px 12px 0', text: '✨ Magic meal plan', onclick: magicPlan }),
+    h('button', { class: 'btn danger', style: 'margin-bottom:12px', text: 'Clear week', onclick: () => confirmBox('Remove all meals from this week?', () => { days.forEach(d => delete state.plan[ymd(d)]); save(); render(); }, 'Clear week') }),
     h('button', { class: 'btn', style: 'margin-bottom:12px', text: '🛒 Add this week to groceries', onclick: () => { pantrySkipped = 0;
       let n = 0; for (const d of days) { const p = state.plan[ymd(d)]; if (p) for (const k in p) for (const id of p[k]) { const r = getR(id); if (r) n += addToGrocery(r, 1); } }
       toast(n ? n + ' ingredients added' + (pantrySkipped ? ' (' + pantrySkipped + ' pantry staples skipped)' : '') : 'Nothing planned this week'); } }),
@@ -819,10 +907,15 @@ function pantryCard() {
     h('div', { class: 'row', style: 'margin-top:8px' }, inp, h('button', { class: 'btn sm', text: 'Add', onclick: add })));
 }
 function trashCard() {
-  return h('div', { class: 'card', style: 'margin-top:12px' }, h('h3', { style: 'margin-top:0', text: 'Recently deleted' }),
+  return h('div', { class: 'card' }, 
+    h('div', { class: 'row' }, 
+      h('h3', { class: 'grow', text: 'Recently deleted' }),
+      state.trash.length ? h('button', { class: 'btn sm danger', text: 'Empty Trash', onclick: () => confirmBox('Permanently delete all items in the trash?', () => { state.trash = []; save(); render(); }, 'Empty Trash') }) : null
+    ),
     state.trash.length ? state.trash.map(r => h('div', { class: 'row', style: 'padding:4px 0' }, h('span', { class: 'grow', text: r.title }),
-      h('button', { class: 'btn sm', text: 'Restore', onclick: () => { state.trash = state.trash.filter(x => x !== r); delete r.deleted; state.recipes.unshift(r); save(); render(); toast('Restored'); } })))
-      : h('p', { class: 'small muted', style: 'margin:0', text: 'Deleted recipes are kept here for 30 days.' }));
+      h('button', { class: 'btn sm', text: 'Restore', onclick: () => { state.trash = state.trash.filter(x => x !== r); delete r.deleted; state.recipes.unshift(r); save(); render(); toast('Restored'); } }),
+      h('button', { class: 'btn sm danger', text: 'Delete', onclick: () => confirmBox('Permanently delete "' + r.title + '"?', () => { state.trash = state.trash.filter(x => x !== r); save(); render(); }, 'Delete') })
+    )) : h('p', { class: 'small muted', text: 'Empty.' }));
 }
 const TABS = [['recipes', '📖', 'Recipes'], ['plan', '📅', 'Plan'], ['grocery', '🛒', 'Groceries'], ['cookbooks', '📚', 'Cookbooks'], ['more', '⚙️', 'More']];
 function render() {
